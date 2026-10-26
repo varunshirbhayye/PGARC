@@ -1,0 +1,625 @@
+#!/usr/bin/env python3
+
+from pathlib import Path
+import subprocess
+import hashlib
+import json
+import os
+import time
+
+
+ROOT = Path(
+    "/data/mtech/Varun/Project3/"
+    "adv_v2_persona_subspace_distilbert_k200"
+)
+
+E9 = (
+    ROOT
+    / "tai_experiments"
+    / "E9_architecture_family_generalization"
+)
+
+TRAINER = (
+    E9
+    / "03_CODE"
+    / "E9_08_train_content_baseline_from_frozen_rep_V001.py"
+)
+
+RUN_ROOT = (
+    E9
+    / "04_RUNS"
+    / "E9_08_CONTENT_BASELINE_V001"
+)
+
+LOG_ROOT = (
+    E9
+    / "logs"
+)
+
+STAGE2_LOCK = (
+    E9
+    / "00_PROTOCOL"
+    / "E9_STAGE2_PROTOCOL_LOCK_V001.json"
+)
+
+MAX_PARALLEL = int(
+    os.environ.get(
+        "MAX_PARALLEL",
+        "3",
+    )
+)
+
+
+JOBS = [
+
+    ("DISTILBERT_ENCODER_ONLY", 42),
+    ("DISTILBERT_ENCODER_ONLY", 43),
+    ("DISTILBERT_ENCODER_ONLY", 44),
+
+    ("GPT2_DECODER_ONLY", 42),
+    ("GPT2_DECODER_ONLY", 43),
+    ("GPT2_DECODER_ONLY", 44),
+
+    ("BART_ENCODER_SIDE", 42),
+    ("BART_ENCODER_SIDE", 43),
+    ("BART_ENCODER_SIDE", 44),
+]
+
+
+def sha256(path):
+
+    h = hashlib.sha256()
+
+    with path.open("rb") as f:
+
+        for block in iter(
+            lambda: f.read(1024 * 1024),
+            b"",
+        ):
+            h.update(block)
+
+    return h.hexdigest()
+
+
+def paths_for(
+    condition,
+    seed,
+):
+
+    run_dir = (
+        RUN_ROOT
+        / condition
+        / f"S{seed}"
+    )
+
+    manifest = (
+        run_dir
+        / "run_manifest.json"
+    )
+
+    checkpoint = (
+        run_dir
+        / "selected_content_epoch05.pt"
+    )
+
+    history = (
+        run_dir
+        / "training_history.csv"
+    )
+
+    log = (
+        LOG_ROOT
+        /
+        (
+            f"E9_08_CONTENT_"
+            f"{condition}_S{seed}_V001.log"
+        )
+    )
+
+    return (
+        run_dir,
+        manifest,
+        checkpoint,
+        history,
+        log,
+    )
+
+
+def verify_complete(
+    condition,
+    seed,
+):
+
+    (
+        run_dir,
+        manifest_path,
+        checkpoint_path,
+        history_path,
+        log_path,
+    ) = paths_for(
+        condition,
+        seed,
+    )
+
+
+    if not manifest_path.exists():
+        return False
+
+
+    for p in (
+        checkpoint_path,
+        history_path,
+    ):
+
+        if not p.exists():
+
+            raise RuntimeError(
+                "Manifest exists but required "
+                f"artifact is missing:\n{p}"
+            )
+
+
+    m = json.loads(
+        manifest_path.read_text(
+            encoding="utf-8"
+        )
+    )
+
+
+    if m.get("status") != "PASS":
+
+        raise RuntimeError(
+            f"Non-PASS manifest:\n"
+            f"{manifest_path}"
+        )
+
+
+    if m.get("condition") != condition:
+
+        raise RuntimeError(
+            f"Condition mismatch:\n"
+            f"{manifest_path}"
+        )
+
+
+    if int(m.get("seed")) != seed:
+
+        raise RuntimeError(
+            f"Seed mismatch:\n"
+            f"{manifest_path}"
+        )
+
+
+    if int(m.get("selected_epoch")) != 5:
+
+        raise RuntimeError(
+            f"Selected epoch is not 5:\n"
+            f"{manifest_path}"
+        )
+
+
+    if (
+        m.get(
+            "validation_used_for_epoch_selection"
+        )
+        is not False
+    ):
+
+        raise RuntimeError(
+            "Validation-driven checkpoint "
+            f"selection detected:\n{manifest_path}"
+        )
+
+
+    if m.get("legacy_test_used") is not False:
+
+        raise RuntimeError(
+            f"Unexpected test use:\n"
+            f"{manifest_path}"
+        )
+
+
+    actual_sha = sha256(
+        checkpoint_path
+    )
+
+
+    recorded_sha = m[
+        "selected_checkpoint_sha256"
+    ]
+
+
+    if actual_sha != recorded_sha:
+
+        raise RuntimeError(
+            f"Checkpoint SHA mismatch:\n"
+            f"{checkpoint_path}"
+        )
+
+
+    return True
+
+
+# ================================================================
+# PREFLIGHT
+# ================================================================
+
+if MAX_PARALLEL < 1:
+
+    raise RuntimeError(
+        "MAX_PARALLEL must be >= 1"
+    )
+
+
+if MAX_PARALLEL > 3:
+
+    raise RuntimeError(
+        "MAX_PARALLEL must not exceed 3"
+    )
+
+
+if not TRAINER.exists():
+
+    raise FileNotFoundError(
+        TRAINER
+    )
+
+
+if not STAGE2_LOCK.exists():
+
+    raise FileNotFoundError(
+        STAGE2_LOCK
+    )
+
+
+protocol = json.loads(
+    STAGE2_LOCK.read_text(
+        encoding="utf-8"
+    )
+)
+
+
+if (
+    protocol.get("status")
+    !=
+    "STAGE2_PROTOCOL_FROZEN"
+):
+
+    raise RuntimeError(
+        "Stage2 protocol is not frozen."
+    )
+
+
+if protocol.get("legacy_test_used") is not False:
+
+    raise RuntimeError(
+        "Stage2 protocol indicates test use."
+    )
+
+
+# ================================================================
+# PREFLIGHT ALL NINE JOBS BEFORE LAUNCH
+# ================================================================
+
+pending = []
+
+
+print("=" * 105)
+print("E9 CONTENT BASELINE V001 LAUNCHER")
+print("=" * 105)
+
+print(
+    "MAX_PARALLEL:",
+    MAX_PARALLEL
+)
+
+print()
+
+
+for condition, seed in JOBS:
+
+    if verify_complete(
+        condition,
+        seed,
+    ):
+
+        print(
+            "ALREADY COMPLETE:",
+            condition,
+            f"S{seed}",
+        )
+
+        continue
+
+
+    (
+        run_dir,
+        manifest_path,
+        checkpoint_path,
+        history_path,
+        log_path,
+    ) = paths_for(
+        condition,
+        seed,
+    )
+
+
+    # Any incomplete directory requires manual audit.
+    if run_dir.exists():
+
+        raise RuntimeError(
+            "Incomplete run directory exists. "
+            "Refusing automatic reuse:\n"
+            f"{run_dir}"
+        )
+
+
+    # Never overwrite an earlier execution log.
+    if log_path.exists():
+
+        raise RuntimeError(
+            "Log exists without verified completed run. "
+            "Refusing overwrite:\n"
+            f"{log_path}"
+        )
+
+
+    pending.append(
+        (
+            condition,
+            seed,
+            log_path,
+        )
+    )
+
+
+print()
+print(
+    "PENDING JOBS:",
+    len(pending)
+)
+
+for condition, seed, _ in pending:
+
+    print(
+        " ",
+        condition,
+        f"S{seed}",
+    )
+
+
+if not pending:
+
+    print()
+    print(
+        "ALL NINE CONTENT BASELINE RUNS "
+        "ALREADY COMPLETE"
+    )
+
+    raise SystemExit(0)
+
+
+# ================================================================
+# PROCESS LAUNCH
+# ================================================================
+
+def launch(
+    condition,
+    seed,
+    log_path,
+):
+
+    log_handle = log_path.open(
+        "x",
+        encoding="utf-8",
+    )
+
+
+    cmd = [
+
+        "python3",
+        "-u",
+
+        str(TRAINER),
+
+        "--condition",
+        condition,
+
+        "--seed",
+        str(seed),
+    ]
+
+
+    proc = subprocess.Popen(
+        cmd,
+        stdout=log_handle,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+
+
+    print(
+        f"STARTED: "
+        f"{condition} "
+        f"S{seed} "
+        f"PID={proc.pid}",
+        flush=True,
+    )
+
+
+    return {
+
+        "condition":
+            condition,
+
+        "seed":
+            seed,
+
+        "process":
+            proc,
+
+        "log_handle":
+            log_handle,
+
+        "log_path":
+            log_path,
+    }
+
+
+queue = list(
+    pending
+)
+
+running = []
+
+failure_seen = False
+
+
+while queue or running:
+
+    # ------------------------------------------------------------
+    # Fill available slots.
+    # ------------------------------------------------------------
+
+    while (
+        queue
+        and
+        len(running) < MAX_PARALLEL
+        and
+        not failure_seen
+    ):
+
+        condition, seed, log_path = (
+            queue.pop(0)
+        )
+
+
+        running.append(
+            launch(
+                condition,
+                seed,
+                log_path,
+            )
+        )
+
+
+    time.sleep(
+        2
+    )
+
+
+    still_running = []
+
+
+    for item in running:
+
+        rc = item[
+            "process"
+        ].poll()
+
+
+        if rc is None:
+
+            still_running.append(
+                item
+            )
+
+            continue
+
+
+        item[
+            "log_handle"
+        ].close()
+
+
+        condition = item[
+            "condition"
+        ]
+
+        seed = item[
+            "seed"
+        ]
+
+
+        if rc != 0:
+
+            print(
+                f"FAIL: "
+                f"{condition} "
+                f"S{seed} "
+                f"return_code={rc}",
+                flush=True,
+            )
+
+            print(
+                "LOG:",
+                item["log_path"],
+                flush=True,
+            )
+
+            failure_seen = True
+
+            continue
+
+
+        if not verify_complete(
+            condition,
+            seed,
+        ):
+
+            print(
+                "FAIL: process returned 0 "
+                "but canonical run did not verify:",
+                condition,
+                f"S{seed}",
+                flush=True,
+            )
+
+            failure_seen = True
+
+            continue
+
+
+        print(
+            "PASS:",
+            condition,
+            f"S{seed}",
+            flush=True,
+        )
+
+
+    running = still_running
+
+
+    # If one failed, do not launch anything else.
+    # Already-running jobs are allowed to finish.
+    if failure_seen and not running:
+        break
+
+
+if failure_seen:
+
+    print()
+    print("=" * 105)
+    print(
+        "CONTENT BASELINE LAUNCHER ABORTED"
+    )
+
+    print(
+        "No further pending jobs were launched."
+    )
+
+    print("=" * 105)
+
+    raise SystemExit(1)
+
+
+print()
+print("=" * 105)
+print(
+    "ALL E9 CONTENT BASELINE V001 RUNS COMPLETE"
+)
+print(
+    "LEGACY TEST USED: FALSE"
+)
+print("=" * 105)
